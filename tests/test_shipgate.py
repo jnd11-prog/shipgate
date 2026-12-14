@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import random
@@ -213,9 +215,11 @@ class FlakePowerTest(unittest.TestCase):
             stats.flake_detection_prob(1.0, 3)
 
     def test_cli_rejects_bad_rate_before_running(self):
-        with self.assertRaises(SystemExit) as ctx:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
             main(["run", "missing.json", "--prompt", "missing.txt", "--flake-rate", "1.5"])
-        self.assertIn("flake_rate", str(ctx.exception.code))
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("flake_rate", err.getvalue())
 
     def test_holm(self):
         adj = stats.holm_adjust([0.01, 0.04, 0.03])

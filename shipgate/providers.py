@@ -113,7 +113,7 @@ class CachedProvider:
     """Content-addressed on-disk cache around any provider.
 
     Keys hash everything that determines a response (provider, prompt, input, trial index; or
-    judge model, rubric, input, output). Re-running an unchanged suite is free and bit-for-bit
+    judge model and instructions, rubric, input, output). Re-running an unchanged suite is free and bit-for-bit
     reproducible; changing the prompt only re-queries what changed.
     """
 
@@ -157,8 +157,8 @@ class CachedProvider:
         return out
 
     def judge(self, case: Case, output: str, rubric: str) -> Tuple[bool, str]:
-        key = self._key("judge", getattr(self.inner, "judge_model", self.inner.name), rubric,
-                        case["input"], output)
+        key = self._key("judge", getattr(self.inner, "judge_model", self.inner.name),
+                        JUDGE_SYSTEM, rubric, case["input"], output)
         hit = self._get(key)
         if hit is not None:
             return bool(hit[0]), hit[1]
