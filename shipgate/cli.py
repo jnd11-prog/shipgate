@@ -101,7 +101,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         run["comparison"] = diff
     ship, reasons = gate(run, diff, args.min_pass, args.allow_regressions, on=args.gate_on,
                          allow_removed=args.allow_removed,
-                         allow_changed=args.allow_changed)
+                         allow_changed=args.allow_changed,
+                         allow_judge_change=args.allow_judge_change)
     run["gate"] = {"ship": ship, "reasons": reasons, "min_pass": args.min_pass,
                    "on": args.gate_on, "cases_needed": power_n,
                    "flake": {"rate": args.flake_rate, "detect_prob": flake_prob,
@@ -137,6 +138,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         if diff["unverified"]:
             print(f"  note        {diff['baseline_label']} was saved by an older Shipgate, so edited "
                   "cases can't be detected; re-run it")
+        if diff["rejudged"]:
+            print(f"  note        judge changed ({diff['judge_change']}), left out of the comparison: "
+                  + ", ".join(diff["rejudged"]))
+        if diff["judge_unverified"]:
+            print(f"  note        {diff['baseline_label']} doesn't record its judge, so a judge change "
+                  "can't be detected; re-run it")
         if diff["baseline_trials"] != args.trials:
             print(f"  note        {diff['baseline_label']} used {diff['baseline_trials']} trial(s) and "
                   f"this run {args.trials}; more trials is a stricter test, so the comparison is biased")
@@ -198,7 +205,8 @@ def cmd_history(args: argparse.Namespace) -> int:
             sig = "significant" if d["significant"] else "not significant"
             print(f"  {'':<{width}}  {d['delta'] * 100:+.0f} pts · {d['fixes']} fixed · "
                   f"{d['regressions']} regressed · Holm-adjusted p={d['p']:.3f} ({sig})"
-                  + (f" · {d['changed']} edited, not compared" if d["changed"] else ""))
+                  + (f" · {d['changed']} edited, not compared" if d["changed"] else "")
+                  + (f" · judge changed, {d['rejudged']} not compared" if d["rejudged"] else ""))
     if h["cases"]:
         print("  cases that have failed (✓ pass, ✗ fail, · not in that run)")
         id_width = max(len(c["id"]) for c in h["cases"])
@@ -235,6 +243,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                    help="allow baseline cases to be missing from the suite")
     r.add_argument("--allow-changed", action="store_true",
                    help="allow cases to differ from the baseline's (they are left out of the comparison)")
+    r.add_argument("--allow-judge-change", action="store_true",
+                   help="allow a different judge than the baseline's (judge-graded cases are left out "
+                        "of the comparison)")
     r.add_argument("--flake-rate", type=float, default=0.2,
                    help="intermittent failure rate to report detection power for")
     r.add_argument("--no-cache", action="store_true", help="disable the response cache")
