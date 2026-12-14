@@ -1,21 +1,64 @@
-"""Command-line entry point: `shipgate {run,calibrate,history} ...`."""
+"""Command-line entry point: `shipgate {run,validate,calibrate,history} ...`.
+
+Exit codes: 0 = SHIP / OK, 1 = BLOCKED / NOT TRUSTED, 2 = bad input, so nothing was decided.
+"""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
-from typing import Any, List, Optional
+from typing import Any, List, NoReturn, Optional
 
 from . import history, report, stats
 from .calibrate import LabelJudge, calibrate, interpret_kappa
 from .providers import AnthropicProvider, CachedProvider, MockProvider
 from .runner import compare, gate, run_suite
+from .validate import suite_problems
+
+
+def _die(message: str) -> NoReturn:
+    print(f"shipgate: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _read(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        _die(f"cannot read {path}: {e}")
 
 
 def _load(path: str) -> Any:
-    with open(path) as f:
-        return json.load(f)
+    try:
+        return json.loads(_read(path))
+    except ValueError as e:
+        _die(f"{path} is not valid JSON: {e}")
+
+
+def _load_suite(path: str) -> Any:
+    suite = _load(path)
+    problems = suite_problems(suite)
+    if problems:
+        _die(f"{path} has {len(problems)} problem(s):\n" + "\n".join(f"  - {p}" for p in problems))
+    return suite
+
+
+def _load_baseline(path: str, suite_name: str) -> Any:
+    base = _load(path)
+    if not isinstance(base, dict) or not {"label", "suite", "summary", "results"} <= base.keys():
+        _die(f"{path} is not a Shipgate run")
+    if base["suite"] != suite_name:
+        _die(f"baseline {path} is from suite {base['suite']!r}, not {suite_name!r}")
+    return base
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    suite = _load_suite(args.suite)
+    critical = sum(c.get("severity") == "critical" for c in suite["cases"])
+    print(f"{suite['name']}: {len(suite['cases'])} cases ({critical} critical), no problems found")
+    return 0
 
 
 def _fmt_ci(ci: Any) -> str:
@@ -27,16 +70,23 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         flake_need = stats.trials_needed(args.flake_rate)
         flake_prob = stats.flake_detection_prob(args.flake_rate, args.trials)
+        if not 0 < args.min_pass <= 1:
+            raise ValueError("min-pass must be above 0 and at most 1")
+        if args.min_pass == 1 and args.gate_on == "lower":
+            raise ValueError("no suite can prove a 100% pass rate; use a lower --min-pass "
+                             "with --gate-on lower")
+        # No finite suite certifies 100%, so there is no case count to report for that bar.
+        power_n = stats.cases_needed(args.min_pass, args.confidence) if args.min_pass < 1 else None
     except ValueError as e:
-        sys.exit(f"shipgate: {e}")
-    suite = _load(args.suite)
-    with open(args.prompt) as f:
-        system_prompt = f.read()
+        _die(str(e))
+    suite = _load_suite(args.suite)
+    system_prompt = _read(args.prompt)
+    baseline = _load_baseline(args.baseline, suite["name"]) if args.baseline else None
 
     provider: Any
     if args.provider == "mock":
         if not args.mock:
-            sys.exit("--mock FILE is required with --provider mock")
+            _die("--mock FILE is required with --provider mock")
         provider = MockProvider(args.mock)
     else:
         provider = AnthropicProvider(model=args.model, judge_model=args.judge_model)
@@ -46,11 +96,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     label = args.label or os.path.splitext(os.path.basename(args.prompt))[0]
     run = run_suite(suite, provider, system_prompt, label, trials=args.trials,
                     workers=args.workers, confidence=args.confidence)
-    diff = compare(run, _load(args.baseline)) if args.baseline else None
+    diff = compare(run, baseline) if baseline else None
     if diff:
         run["comparison"] = diff
-    ship, reasons = gate(run, diff, args.min_pass, args.allow_regressions, on=args.gate_on)
-    power_n = stats.cases_needed(args.min_pass, args.confidence)
+    ship, reasons = gate(run, diff, args.min_pass, args.allow_regressions, on=args.gate_on,
+                         allow_removed=args.allow_removed)
     run["gate"] = {"ship": ship, "reasons": reasons, "min_pass": args.min_pass,
                    "on": args.gate_on, "cases_needed": power_n,
                    "flake": {"rate": args.flake_rate, "detect_prob": flake_prob,
@@ -80,7 +130,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  vs {diff['baseline_label']:<8} {diff['delta'] * 100:+.0f} pts · "
               f"{len(diff['fixes'])} fixed · {len(diff['regressions'])} regressed · "
               f"McNemar p={diff['mcnemar_p']:.3f} ({sig})")
-    if s["total"] < power_n:
+        if diff["baseline_trials"] != args.trials:
+            print(f"  note        {diff['baseline_label']} used {diff['baseline_trials']} trial(s) and "
+                  f"this run {args.trials}; more trials is a stricter test, so the comparison is biased")
+    if power_n and s["total"] < power_n:
         print(f"  power       {s['total']} cases can't certify {args.min_pass:.0%} at {conf}; "
               f"need ≥{power_n} all-passing cases")
     if args.trials < flake_need:
@@ -170,11 +223,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("--gate-on", choices=["point", "lower"], default="point",
                    help="gate on the observed rate or its lower confidence bound")
     r.add_argument("--allow-regressions", action="store_true")
+    r.add_argument("--allow-removed", action="store_true",
+                   help="allow baseline cases to be missing from the suite")
     r.add_argument("--flake-rate", type=float, default=0.2,
                    help="intermittent failure rate to report detection power for")
     r.add_argument("--no-cache", action="store_true", help="disable the response cache")
     r.add_argument("--out", default="runs", help="output directory")
     r.set_defaults(func=cmd_run)
+
+    v = sub.add_parser("validate", help="check a suite file for mistakes without running it")
+    v.add_argument("suite", help="path to suite JSON")
+    v.set_defaults(func=cmd_validate)
 
     c = sub.add_parser("calibrate", help="measure LLM-judge agreement with human labels")
     c.add_argument("labels", help="path to human-labeled replies JSON")

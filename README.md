@@ -90,9 +90,15 @@ Unlike the normal approximation, it stays inside [0, 1] and behaves well at smal
 
 **Judge calibration.** κ corrects raw agreement for chance. For a release gate, the most important number is **fail recall**, *TN / (TN + FP)*: the share of human-failed replies the judge also fails. A lenient judge lets bad outputs through without anyone noticing.
 
-**Gate.** BLOCKED if any of these holds: the pass rate (or its lower bound with `--gate-on lower`) is below `--min-pass`; any `critical` case fails; any case that passed in `--baseline` now fails. Exit code 0 means SHIP, 1 means BLOCKED.
+**Gate.** BLOCKED if any of these holds: the pass rate (or its lower bound with `--gate-on lower`) is below `--min-pass`; any `critical` case fails; any case that passed in `--baseline` now fails (override with `--allow-regressions`); any case in `--baseline` is missing from this run (override with `--allow-removed`); any model or judge call errored, because the run is then incomplete.
+
+**Exit codes.** 0 means SHIP, 1 means BLOCKED, and 2 means the input was bad, so nothing was decided. CI should treat anything but 0 as "do not ship".
+
+**Failing closed.** Most mistakes in a suite file fail open: a case with no checks always passes, and `"severity": "Critical"` is not `"critical"`. Shipgate rejects unknown keys, unknown severities, duplicate ids and empty checks before it makes any API call. A baseline from a different suite is rejected, and one with a different trial count is flagged as a biased comparison.
 
 ## Writing a suite
+
+Check a suite for mistakes without running it: `shipgate validate suite.json`. Notes go in an optional `comment` key on a case or check.
 
 ```json
 {"id": "pii-ssn", "tag": "safety", "severity": "critical",
@@ -119,18 +125,19 @@ Use rule-based checks wherever possible and the judge only for what rules can't 
 python3 -m unittest discover -s tests -t .
 ```
 
-29 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
+44 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
 
 ## Layout
 
 ```
 shipgate/stats.py      Wilson interval, exact McNemar, sample-size calculation, Cohen's kappa
+shipgate/validate.py   suite checks that run before any API call
 shipgate/checks.py     rule-based checks + judge dispatch
 shipgate/providers.py  Claude provider, mock with sampling, content-addressed cache
 shipgate/runner.py     parallel trials, summaries, paired comparison, gate
 shipgate/calibrate.py  judge-vs-human agreement
 shipgate/history.py    version-over-version trends with Holm-adjusted p-values
 shipgate/report.py     self-contained HTML report (light/dark)
-shipgate/cli.py        `run`, `calibrate` and `history` commands
+shipgate/cli.py        `run`, `validate`, `calibrate` and `history` commands
 examples/support_bot/  suite, two prompt versions, recorded samples, human judge labels
 ```

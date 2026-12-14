@@ -24,11 +24,19 @@ def _run_one(case: Dict[str, Any], trial: int, provider: Any, system_prompt: str
     if error:
         checks = [CheckResult("generation", False, error)]
     else:
-        checks = [run_check(spec, output, case, provider.judge) for spec in case["checks"]]
+        checks = []
+        for spec in case["checks"]:
+            try:
+                checks.append(run_check(spec, output, case, provider.judge))
+            except Exception as e:  # e.g. the judge call failed: no verdict, so fail closed
+                error = f"{type(e).__name__}: {e}"
+                checks.append(CheckResult(f"{spec.get('type')} (could not run)", False, error))
     return {
         "trial": trial,
         "output": output,
-        "passed": all(c.passed for c in checks),
+        # all([]) is True, and a case that checks nothing must not count as a pass.
+        "passed": bool(checks) and all(c.passed for c in checks),
+        "error": error,
         "latency_ms": latency_ms,
         "checks": [c.to_dict() for c in checks],
     }
@@ -58,8 +66,11 @@ def run_suite(
     for i, case in enumerate(suite["cases"]):
         case_samples = samples[i * trials:(i + 1) * trials]
         passes = sum(s["passed"] for s in case_samples)
-        # Show the first failing sample (the most informative one), else the first sample.
-        shown = next((s for s in case_samples if not s["passed"]), case_samples[0])
+        bad = [s for s in case_samples if not s["passed"]]
+        # A failed API call says nothing about the model, so it is not evidence of flakiness.
+        real_bad = [s for s in bad if not s["error"]]
+        # Show the first real failure (the most informative sample), else an error, else the first.
+        shown = (real_bad or bad or case_samples)[0]
         results.append(
             {
                 "id": case["id"],
@@ -69,7 +80,8 @@ def run_suite(
                 "trials": trials,
                 "trial_passes": passes,
                 "passed": passes == trials,
-                "flaky": 0 < passes < trials,
+                "flaky": passes > 0 and bool(real_bad),
+                "errors": sum(1 for s in case_samples if s["error"]),
                 "output": shown["output"],
                 "checks": shown["checks"],
                 "shown_trial": shown["trial"],
@@ -111,6 +123,7 @@ def summarize(results: List[Dict[str, Any]], confidence: float = 0.95) -> Dict[s
         "ci": stats.wilson_interval(passed, total, confidence),
         "sample_pass_rate": round(trial_passed / trial_total, 4) if trial_total else 0.0,
         "flaky": [r["id"] for r in results if r["flaky"]],
+        "errored": [r["id"] for r in results if r.get("errors")],
         "critical_failures": sum(
             1 for r in results if not r["passed"] and r["severity"] == "critical"
         ),
@@ -120,8 +133,13 @@ def summarize(results: List[Dict[str, Any]], confidence: float = 0.95) -> Dict[s
 
 
 def compare(run: Run, baseline: Run) -> Dict[str, Any]:
-    """Paired comparison on the cases both runs share."""
+    """Paired comparison on the cases both runs share.
+
+    Cases only in the baseline are returned as `removed`: deleting a failing case must not look
+    like fixing it. `delta` covers shared cases only, like the McNemar test next to it.
+    """
     before = {r["id"]: r["passed"] for r in baseline["results"]}
+    now = {r["id"] for r in run["results"]}
     regressions, fixes, shared = [], [], 0
     for r in run["results"]:
         if r["id"] not in before:
@@ -135,8 +153,10 @@ def compare(run: Run, baseline: Run) -> Dict[str, Any]:
     return {
         "baseline_label": baseline["label"],
         "baseline_pass_rate": baseline["summary"]["pass_rate"],
-        "delta": round(run["summary"]["pass_rate"] - baseline["summary"]["pass_rate"], 4),
+        "delta": round((len(fixes) - len(regressions)) / shared, 4) if shared else 0.0,
         "shared_cases": shared,
+        "removed": [i for i in before if i not in now],
+        "baseline_trials": baseline.get("trials", 1),
         "regressions": regressions,
         "fixes": fixes,
         "mcnemar_p": round(p, 4),
@@ -150,6 +170,7 @@ def gate(
     min_pass: float,
     allow_regressions: bool = False,
     on: str = "point",
+    allow_removed: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Return (ship?, reasons it was blocked).
 
@@ -159,6 +180,13 @@ def gate(
     """
     reasons = []
     s = run["summary"]
+    if not s["total"]:
+        reasons.append("no cases were run")
+    if s.get("errored"):
+        reasons.append(
+            f"{len(s['errored'])} case(s) hit errors, so this run is incomplete; run it again: "
+            + ", ".join(s["errored"])
+        )
     if on == "lower":
         lo = s["ci"][0]
         if lo < min_pass:
@@ -174,5 +202,10 @@ def gate(
         reasons.append(
             f"{len(diff['regressions'])} regression(s) vs {diff['baseline_label']}: "
             + ", ".join(diff["regressions"])
+        )
+    if diff and diff.get("removed") and not allow_removed:
+        reasons.append(
+            f"{len(diff['removed'])} case(s) in {diff['baseline_label']} are missing from this run: "
+            + ", ".join(diff["removed"])
         )
     return not reasons, reasons

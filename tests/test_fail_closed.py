@@ -1,0 +1,184 @@
+"""The gate must never say SHIP because something was misspelled, missing or broken."""
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+from shipgate import providers
+from shipgate.cli import main
+from shipgate.providers import CachedProvider
+from shipgate.runner import compare, gate, run_suite
+from shipgate.validate import suite_problems
+
+EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "support_bot", "suite.json")
+OK = {"type": "contains", "value": "ok"}
+BAD = {"type": "contains", "value": "nope"}
+JUDGE = {"type": "judge", "rubric": "r"}
+
+
+def case(case_id, *checks, **extra):
+    return dict({"id": case_id, "input": "q", "checks": list(checks)}, **extra)
+
+
+def suite(*cases, name="S"):
+    return {"name": name, "cases": list(cases)}
+
+
+class Fake:
+    name = "fake"
+
+    def __init__(self, generate=lambda trial: "ok", judge=lambda: (True, "fine")):
+        self._generate, self._judge = generate, judge
+
+    def generate(self, case, system_prompt, trial=0):
+        return self._generate(trial)
+
+    def judge(self, case, output, rubric):
+        return self._judge()
+
+
+def boom(*_):
+    raise RuntimeError("503")
+
+
+class ValidateTest(unittest.TestCase):
+    def assertProblem(self, data, text):
+        self.assertIn(text, "\n".join(suite_problems(data)))
+
+    def test_example_suite_is_valid(self):
+        with open(EXAMPLE) as f:
+            self.assertEqual(suite_problems(json.load(f)), [])
+
+    def test_mistakes_that_would_fail_open(self):
+        self.assertProblem(suite(case("a")), "at least one check")
+        self.assertProblem(suite(case("a", OK, severity="Critical")), "severity 'Critical'")
+        self.assertProblem(suite(case("a", OK, sevrity="critical")), "unknown key 'sevrity'")
+        self.assertProblem(suite(case("a", OK), case("a", OK)), "duplicate id")
+        self.assertProblem(suite(case("a", {"type": "regex", "pattern": "x", "should_mach": False})), "'should_mach'")
+        self.assertProblem(suite(case("a", {"type": "not_contains", "any_of": []})), "'any_of'")
+        self.assertProblem(suite(case("a", {"type": "contains", "value": ""})), "'value'")
+
+    def test_malformed_input_is_reported_not_raised(self):
+        for data in (None, [], {}, suite(), suite(7), suite(case("a", 7)), suite(case("a", {"type": []})),
+                     suite(case("a", {"type": "regex", "pattern": "("})),
+                     suite(case("a", {"type": "max_words", "value": True})),
+                     suite(case(["a"], OK)), suite(case("a", OK, severity=[]))):
+            self.assertTrue(suite_problems(data), data)
+
+    def test_reports_every_problem_at_once(self):
+        self.assertEqual(len(suite_problems(suite(case("a"), case("b", {"type": "nope"})))), 2)
+
+
+class ErrorsTest(unittest.TestCase):
+    def test_judge_error_does_not_sink_the_run(self):
+        run = run_suite(suite(case("a", OK), case("b", JUDGE)), Fake(judge=boom), "", "x")
+        self.assertEqual([r["passed"] for r in run["results"]], [True, False])
+        self.assertEqual(run["summary"]["errored"], ["b"])
+
+    def test_errors_block_even_when_the_bar_is_met(self):
+        run = run_suite(suite(case("a", OK), case("b", JUDGE)), Fake(judge=boom), "", "x")
+        ship, reasons = gate(run, None, 0.5)
+        self.assertFalse(ship)
+        self.assertIn("incomplete", reasons[0])
+
+    def test_error_is_not_flakiness_and_real_failure_is_shown(self):
+        run = run_suite(suite(case("a", OK)), Fake(lambda t: boom() if t == 0 else "ok"), "", "x", trials=3)
+        self.assertEqual(run["summary"]["flaky"], [])
+        self.assertEqual(run["results"][0]["errors"], 1)
+        mixed = run_suite(suite(case("a", OK)), Fake(lambda t: [boom, lambda: "no", lambda: "ok"][t]()),
+                          "", "x", trials=3)
+        self.assertEqual(mixed["summary"]["flaky"], ["a"])
+        self.assertEqual(mixed["results"][0]["output"], "no")
+
+    def test_empty_checks_and_empty_suite_do_not_pass(self):
+        self.assertFalse(run_suite(suite(case("a")), Fake(), "", "x")["results"][0]["passed"])
+        self.assertFalse(gate(run_suite(suite(), Fake(), "", "x"), None, 0.0)[0])
+
+
+class CompareTest(unittest.TestCase):
+    def test_removed_case_blocks_unless_allowed(self):
+        base = run_suite(suite(case("a", OK), case("b", BAD)), Fake(), "", "base")
+        run = run_suite(suite(case("a", OK)), Fake(), "", "new")
+        diff = compare(run, base)
+        self.assertEqual((diff["removed"], diff["delta"]), (["b"], 0.0))
+        self.assertFalse(gate(run, diff, 0.85)[0])
+        self.assertTrue(gate(run, diff, 0.85, allow_removed=True)[0])
+
+    def test_delta_ignores_new_cases(self):
+        base = run_suite(suite(case("a", OK)), Fake(), "", "base")
+        run = run_suite(suite(case("a", OK), case("new", BAD)), Fake(), "", "new")
+        self.assertEqual(compare(run, base)["delta"], 0.0)
+
+
+class JudgeCacheTest(unittest.TestCase):
+    def test_new_judge_instructions_miss_the_cache(self):
+        calls = []
+        fake = Fake(judge=lambda: (calls.append(1) or True, "ok"))
+        with tempfile.TemporaryDirectory() as d:
+            p = CachedProvider(fake, d)
+            p.judge(case("a"), "out", "r")
+            p.judge(case("a"), "out", "r")
+            self.assertEqual(len(calls), 1)
+            with mock.patch.object(providers, "JUDGE_SYSTEM", "stricter"):
+                p.judge(case("a"), "out", "r")
+            self.assertEqual(len(calls), 2)
+
+
+class CliTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+
+    def path(self, name, data=None):
+        p = os.path.join(self.dir, name)
+        if data is not None:
+            with open(p, "w") as f:
+                f.write(data if isinstance(data, str) else json.dumps(data))
+        return p
+
+    def cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = main(list(args))
+            except SystemExit as e:
+                code = e.code
+        return code, out.getvalue()
+
+    def run_cmd(self, data, *extra):
+        return self.cli("run", self.path("s.json", data), "--prompt", self.path("p.txt", "x"), "--mock",
+                        self.path("m.json", {"a": {"output": "ok"}}), "--out", self.dir, *extra)
+
+    def test_validate_command(self):
+        self.assertEqual(self.cli("validate", EXAMPLE)[0], 0)
+        self.assertEqual(self.cli("validate", self.path("s.json", suite(case("a"))))[0], 2)
+
+    def test_bad_input_exits_2_not_1(self):
+        good = suite(case("a", OK))
+        self.assertEqual(self.cli("validate", self.path("missing.json"))[0], 2)
+        self.assertEqual(self.cli("validate", self.path("junk.json", "{"))[0], 2)
+        self.assertEqual(self.run_cmd(suite(case("a")))[0], 2)
+        self.assertEqual(self.run_cmd(good, "--min-pass", "0")[0], 2)
+        self.assertEqual(self.run_cmd(good, "--min-pass", "1", "--gate-on", "lower")[0], 2)
+        self.assertEqual(self.run_cmd(good, "--baseline", self.path("b.json", {}))[0], 2)
+
+    def test_min_pass_of_one_works(self):
+        self.assertEqual(self.run_cmd(suite(case("a", OK)), "--min-pass", "1")[0], 0)
+
+    def test_baseline_suite_and_trials(self):
+        base = run_suite(suite(case("a", OK)), Fake(), "", "base")
+        b = self.path("b.json", base)
+        self.assertEqual(self.run_cmd(suite(case("a", OK), name="Other"), "--baseline", b)[0], 2)
+        code, out = self.run_cmd(suite(case("a", OK)), "--baseline", b, "--trials", "3")
+        self.assertEqual(code, 0)
+        self.assertIn("comparison is biased", out)
+        with open(self.path("p.html")) as f:
+            self.assertIn("comparison is biased", f.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

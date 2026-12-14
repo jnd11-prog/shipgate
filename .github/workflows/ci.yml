@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # ubuntu-latest (26.04) has no Python 3.9 build.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -m unittest discover -s tests -t . -v
+      - name: Demo gate blocks the regressed prompt
+        run: |
+          E=examples/support_bot
+          python -m shipgate run $E/suite.json --prompt $E/prompts/v1.txt --mock $E/mock/v1.json --trials 5 || true
+          if python -m shipgate run $E/suite.json --prompt $E/prompts/v2.txt --mock $E/mock/v2.json \
+               --trials 5 --baseline runs/v1.json; then
+            echo "expected the gate to block v2"; exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shipgate-reports-py${{ matrix.python }}
+          path: runs/*.html

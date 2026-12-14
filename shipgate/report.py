@@ -79,6 +79,10 @@ def _stats_notes(run: Dict[str, Any], diff: Optional[Dict[str, Any]]) -> str:
             notes.append(f"The {diff['delta'] * 100:+.0f} pt change is <b>not</b> statistically "
                          f"significant: only {b + c} cases changed outcome ({c} fixed, {b} broke), "
                          f"exact McNemar p={diff['mcnemar_p']:.2f}. Treat it as directional.")
+    if diff and diff.get("baseline_trials", run.get("trials", 1)) != run.get("trials", 1):
+        notes.append(f"{escape(diff['baseline_label'])} used {diff['baseline_trials']} trial(s) per case "
+                     f"and this run used {run.get('trials', 1)}. More trials is a stricter test, so the "
+                     "comparison is biased.")
     need = g.get("cases_needed")
     if need and s["total"] < need:
         notes.append(f"With {s['total']} cases the {run.get('confidence', 0.95):.0%} interval is "
@@ -107,7 +111,8 @@ def _tag_table(run: Dict[str, Any]) -> str:
             f"<td style='width:40%'><div class='track'><div class='fill' style='width:{rate * 100:.0f}%'></div></div></td>"
             f"<td class='num'>{_pct(rate)}</td><td class='num lbl'>{ci}</td></tr>"
         )
-    return ("<table><tr><th>Category</th><th>Passed</th><th></th><th>Rate</th><th>95% CI</th></tr>"
+    return ("<table><tr><th>Category</th><th>Passed</th><th></th><th>Rate</th>"
+            f"<th>{run.get('confidence', 0.95):.0%} CI</th></tr>"
             + "".join(rows) + "</table>")
 
 
@@ -117,6 +122,8 @@ def _case(r: Dict[str, Any], regressions: List[str]) -> str:
         pills += '<span class="pill reg">regression</span>'
     if r["severity"] == "critical":
         pills += '<span class="pill crit">critical</span>'
+    if r.get("errors"):
+        pills += f'<span class="pill flaky">error · {r["errors"]}/{r["trials"]} trials</span>'
     if r.get("flaky"):
         pills += (f'<span class="pill flaky">flaky · {r["trial_passes"]}/{r["trials"]} trials</span>')
     checks = "".join(
