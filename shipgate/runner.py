@@ -1,6 +1,8 @@
 """Run a suite, summarize results with uncertainty, diff against a baseline, and apply the gate."""
 from __future__ import annotations
 
+import hashlib
+import json
 import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +13,13 @@ from . import stats
 from .checks import CheckResult, run_check
 
 Run = Dict[str, Any]
+
+
+def fingerprint(case: Dict[str, Any]) -> str:
+    """Hash of what a case tests: its input, severity and checks. Tags and comments don't count."""
+    checks = [{k: v for k, v in spec.items() if k != "comment"} for spec in case["checks"]]
+    blob = json.dumps([case["input"], case.get("severity", "normal"), checks], sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
 
 def _run_one(case: Dict[str, Any], trial: int, provider: Any, system_prompt: str) -> Dict[str, Any]:
@@ -77,6 +86,7 @@ def run_suite(
                 "tag": case.get("tag", "untagged"),
                 "severity": case.get("severity", "normal"),
                 "input": case["input"],
+                "fingerprint": fingerprint(case),
                 "trials": trials,
                 "trial_passes": passes,
                 "passed": passes == trials,
@@ -135,15 +145,25 @@ def summarize(results: List[Dict[str, Any]], confidence: float = 0.95) -> Dict[s
 def compare(run: Run, baseline: Run) -> Dict[str, Any]:
     """Paired comparison on the cases both runs share.
 
+    A case whose input, severity or checks were edited is a different test under the same id, so
+    it is returned as `changed` and left out of the comparison: loosening a check is not a fix.
+    Baselines from before 0.4 have no fingerprints; those cases are counted in `unverified`.
+
     Cases only in the baseline are returned as `removed`: deleting a failing case must not look
     like fixing it. `delta` covers shared cases only, like the McNemar test next to it.
     """
     before = {r["id"]: r["passed"] for r in baseline["results"]}
     now = {r["id"] for r in run["results"]}
-    regressions, fixes, shared = [], [], 0
+    prints = {r["id"]: r.get("fingerprint") for r in baseline["results"]}
+    regressions, fixes, changed, shared, unverified = [], [], [], 0, 0
     for r in run["results"]:
         if r["id"] not in before:
             continue
+        old, new = prints[r["id"]], r.get("fingerprint")
+        if old and new and old != new:
+            changed.append(r["id"])
+            continue
+        unverified += not (old and new)
         shared += 1
         if before[r["id"]] and not r["passed"]:
             regressions.append(r["id"])
@@ -155,6 +175,8 @@ def compare(run: Run, baseline: Run) -> Dict[str, Any]:
         "baseline_pass_rate": baseline["summary"]["pass_rate"],
         "delta": round((len(fixes) - len(regressions)) / shared, 4) if shared else 0.0,
         "shared_cases": shared,
+        "changed": changed,
+        "unverified": unverified,
         "removed": [i for i in before if i not in now],
         "baseline_trials": baseline.get("trials", 1),
         "regressions": regressions,
@@ -171,6 +193,7 @@ def gate(
     allow_regressions: bool = False,
     on: str = "point",
     allow_removed: bool = False,
+    allow_changed: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Return (ship?, reasons it was blocked).
 
@@ -207,5 +230,10 @@ def gate(
         reasons.append(
             f"{len(diff['removed'])} case(s) in {diff['baseline_label']} are missing from this run: "
             + ", ".join(diff["removed"])
+        )
+    if diff and diff.get("changed") and not allow_changed:
+        reasons.append(
+            f"{len(diff['changed'])} case(s) were edited since {diff['baseline_label']}, so they can't "
+            "be compared; re-run the baseline on this suite: " + ", ".join(diff["changed"])
         )
     return not reasons, reasons
