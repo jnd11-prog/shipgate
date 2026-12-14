@@ -79,6 +79,12 @@ def _stats_notes(run: Dict[str, Any], diff: Optional[Dict[str, Any]]) -> str:
             notes.append(f"The {diff['delta'] * 100:+.0f} pt change is <b>not</b> statistically "
                          f"significant: only {b + c} cases changed outcome ({c} fixed, {b} broke), "
                          f"exact McNemar p={diff['mcnemar_p']:.2f}. Treat it as directional.")
+    if diff and diff.get("changed"):
+        notes.append(f"Edited since {escape(diff['baseline_label'])}, so left out of the comparison: "
+                     f"{escape(', '.join(diff['changed']))}.")
+    if diff and diff.get("unverified"):
+        notes.append(f"{escape(diff['baseline_label'])} was saved by an older Shipgate, so cases edited "
+                     "since then can't be detected. Re-run it.")
     if diff and diff.get("baseline_trials", run.get("trials", 1)) != run.get("trials", 1):
         notes.append(f"{escape(diff['baseline_label'])} used {diff['baseline_trials']} trial(s) per case "
                      f"and this run used {run.get('trials', 1)}. More trials is a stricter test, so the "

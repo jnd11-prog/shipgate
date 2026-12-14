@@ -10,7 +10,7 @@ from unittest import mock
 from shipgate import providers
 from shipgate.cli import main
 from shipgate.providers import CachedProvider
-from shipgate.runner import compare, gate, run_suite
+from shipgate.runner import compare, fingerprint, gate, run_suite
 from shipgate.validate import suite_problems
 
 EXAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "support_bot", "suite.json")
@@ -113,6 +113,39 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(compare(run, base)["delta"], 0.0)
 
 
+class ChangedCaseTest(unittest.TestCase):
+    def runs(self, before, after):
+        return (run_suite(suite(*after), Fake(), "", "new"), run_suite(suite(*before), Fake(), "", "base"))
+
+    def test_loosened_check_is_not_a_fix(self):
+        run, base = self.runs([case("a", OK), case("b", BAD)], [case("a", OK), case("b", OK)])
+        diff = compare(run, base)
+        self.assertEqual((diff["changed"], diff["fixes"], diff["shared_cases"], diff["delta"]), (["b"], [], 1, 0.0))
+        ship, reasons = gate(run, diff, 0.85)
+        self.assertFalse(ship)
+        self.assertIn("edited since base", reasons[0])
+        self.assertTrue(gate(run, diff, 0.85, allow_changed=True)[0])
+
+    def test_allow_changed_still_blocks_other_regressions(self):
+        run, base = self.runs([case("a", OK), case("b", BAD)], [case("a", OK), case("b", OK)])
+        run["results"][0]["passed"] = False
+        self.assertFalse(gate(run, compare(run, base), 0.0, allow_changed=True)[0])
+
+    def test_what_counts_as_a_change(self):
+        a = case("a", OK)
+        same = [case("z", OK, tag="t", comment="c"), case("a", dict(OK, comment="why")), case("a", OK, severity="normal")]
+        different = [case("a", BAD), case("a", OK, OK), case("a", OK, severity="critical"), dict(a, input="other")]
+        self.assertTrue(all(fingerprint(c) == fingerprint(a) for c in same))
+        self.assertTrue(all(fingerprint(c) != fingerprint(a) for c in different))
+
+    def test_old_baseline_is_compared_but_flagged(self):
+        run, base = self.runs([case("a", OK)], [case("a", OK)])
+        del base["results"][0]["fingerprint"]
+        diff = compare(run, base)
+        self.assertEqual((diff["unverified"], diff["shared_cases"], diff["changed"]), (1, 1, []))
+        self.assertTrue(gate(run, diff, 0.85)[0])
+
+
 class JudgeCacheTest(unittest.TestCase):
     def test_new_judge_instructions_miss_the_cache(self):
         calls = []
@@ -178,6 +211,17 @@ class CliTest(unittest.TestCase):
         self.assertIn("comparison is biased", out)
         with open(self.path("p.html")) as f:
             self.assertIn("comparison is biased", f.read())
+
+    def test_edited_case_blocks_and_is_reported(self):
+        b = self.path("b.json", run_suite(suite(case("a", BAD)), Fake(), "", "base"))
+        code, out = self.run_cmd(suite(case("a", OK)), "--baseline", b)
+        self.assertEqual(code, 1)
+        self.assertIn("0 fixed", out)
+        with open(self.path("p.html")) as f:
+            self.assertIn("left out of the comparison", f.read())
+        self.assertEqual(self.run_cmd(suite(case("a", OK)), "--baseline", b, "--allow-changed")[0], 0)
+        code, out = self.cli("history", b, self.path("p.json"))
+        self.assertIn("1 edited, not compared", out)
 
 
 if __name__ == "__main__":

@@ -66,7 +66,8 @@ def build(runs: Sequence[Run]) -> Tuple[Dict[str, Any], List[str]]:
             d = diffs[i - 1]
             p = adjusted[i - 1]
             row["diff"] = {"delta": d["delta"], "fixes": len(d["fixes"]),
-                           "regressions": len(d["regressions"]), "p": p, "significant": p < 0.05}
+                           "regressions": len(d["regressions"]),
+                           "changed": len(d["changed"]), "p": p, "significant": p < 0.05}
         rows.append(row)
 
     outcomes = [{r["id"]: r["passed"] for r in run["results"]} for run in kept]
