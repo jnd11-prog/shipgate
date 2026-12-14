@@ -2,7 +2,7 @@
 
 **A statistically honest release gate for LLM features.**
 
-**[Live demo and reports](https://jnd11-prog.github.io/shipgate/)** · Install: `pip install git+https://github.com/jnd11-prog/shipgate@v0.2.0`
+**[Live demo and reports](https://jnd11-prog.github.io/shipgate/)** · Install: `pip install git+https://github.com/jnd11-prog/shipgate@v0.3.0`
 
 Teams change prompts and models all the time, and they usually decide whether a change is "better" from one run of a few dozen examples. That decision mixes up three different sources of error:
 
