@@ -87,6 +87,7 @@ def run_suite(
                 "severity": case.get("severity", "normal"),
                 "input": case["input"],
                 "fingerprint": fingerprint(case),
+                "judged": any(spec["type"] == "judge" for spec in case["checks"]),
                 "trials": trials,
                 "trial_passes": passes,
                 "passed": passes == trials,
@@ -104,6 +105,7 @@ def run_suite(
         "label": label,
         "suite": suite["name"],
         "provider": provider.name,
+        "judge": getattr(provider, "judge_info", None),
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "trials": trials,
         "confidence": confidence,
@@ -142,6 +144,12 @@ def summarize(results: List[Dict[str, Any]], confidence: float = 0.95) -> Dict[s
     }
 
 
+def describe_judge_change(old: Dict[str, str], new: Dict[str, str]) -> str:
+    if old["model"] != new["model"]:
+        return f"{old['model']} → {new['model']}"
+    return f"{new['model']} with new instructions"
+
+
 def compare(run: Run, baseline: Run) -> Dict[str, Any]:
     """Paired comparison on the cases both runs share.
 
@@ -149,13 +157,19 @@ def compare(run: Run, baseline: Run) -> Dict[str, Any]:
     it is returned as `changed` and left out of the comparison: loosening a check is not a fix.
     Baselines from before 0.4 have no fingerprints; those cases are counted in `unverified`.
 
+    If the judge's model or instructions changed, judge-graded cases are returned as `rejudged` and
+    left out too: a more lenient grader is not a better model. Rule-based cases still compare.
+
     Cases only in the baseline are returned as `removed`: deleting a failing case must not look
     like fixing it. `delta` covers shared cases only, like the McNemar test next to it.
     """
     before = {r["id"]: r["passed"] for r in baseline["results"]}
     now = {r["id"] for r in run["results"]}
     prints = {r["id"]: r.get("fingerprint") for r in baseline["results"]}
-    regressions, fixes, changed, shared, unverified = [], [], [], 0, 0
+    regressions, fixes, changed, rejudged, shared, unverified = [], [], [], [], 0, 0
+    old_judge, new_judge = baseline.get("judge"), run.get("judge")
+    judge_known = bool(old_judge and new_judge)
+    judge_unverified = False
     for r in run["results"]:
         if r["id"] not in before:
             continue
@@ -163,6 +177,11 @@ def compare(run: Run, baseline: Run) -> Dict[str, Any]:
         if old and new and old != new:
             changed.append(r["id"])
             continue
+        if r.get("judged"):
+            if judge_known and old_judge != new_judge:
+                rejudged.append(r["id"])
+                continue
+            judge_unverified = judge_unverified or not judge_known
         unverified += not (old and new)
         shared += 1
         if before[r["id"]] and not r["passed"]:
@@ -177,6 +196,9 @@ def compare(run: Run, baseline: Run) -> Dict[str, Any]:
         "shared_cases": shared,
         "changed": changed,
         "unverified": unverified,
+        "rejudged": rejudged,
+        "judge_change": describe_judge_change(old_judge, new_judge) if rejudged else None,
+        "judge_unverified": judge_unverified,
         "removed": [i for i in before if i not in now],
         "baseline_trials": baseline.get("trials", 1),
         "regressions": regressions,
@@ -194,6 +216,7 @@ def gate(
     on: str = "point",
     allow_removed: bool = False,
     allow_changed: bool = False,
+    allow_judge_change: bool = False,
 ) -> Tuple[bool, List[str]]:
     """Return (ship?, reasons it was blocked).
 
@@ -235,5 +258,11 @@ def gate(
         reasons.append(
             f"{len(diff['changed'])} case(s) were edited since {diff['baseline_label']}, so they can't "
             "be compared; re-run the baseline on this suite: " + ", ".join(diff["changed"])
+        )
+    if diff and diff.get("rejudged") and not allow_judge_change:
+        reasons.append(
+            f"the judge changed since {diff['baseline_label']} ({diff['judge_change']}), so "
+            f"{len(diff['rejudged'])} judge-graded case(s) can't be compared; re-run the baseline "
+            "with this judge: " + ", ".join(diff["rejudged"])
         )
     return not reasons, reasons

@@ -18,6 +18,11 @@ JUDGE_SYSTEM = (
 Case = Dict[str, Any]
 
 
+def describe_judge(model: str) -> Dict[str, str]:
+    """Identify a judge. A different model or different instructions is a different grader."""
+    return {"model": model, "instructions": hashlib.sha256(JUDGE_SYSTEM.encode()).hexdigest()[:16]}
+
+
 class MockProvider:
     """Replays recorded outputs and judge verdicts keyed by case id. No network, no cost.
 
@@ -26,6 +31,7 @@ class MockProvider:
     """
 
     name = "mock"
+    judge_info = {"model": "mock"}
 
     def __init__(self, path: str):
         with open(path) as f:
@@ -61,6 +67,10 @@ class AnthropicProvider:
         self.model = model
         self.judge_model = judge_model
         self.name = f"anthropic:{model}"
+
+    @property
+    def judge_info(self) -> Dict[str, str]:
+        return describe_judge(self.judge_model)
 
     @staticmethod
     def _text(resp: Any) -> str:
@@ -125,6 +135,10 @@ class CachedProvider:
         self.misses = 0
         self._lock = threading.Lock()
         os.makedirs(cache_dir, exist_ok=True)
+
+    @property
+    def judge_info(self) -> Optional[Dict[str, str]]:
+        return getattr(self.inner, "judge_info", None)
 
     def _key(self, *parts: Any) -> str:
         blob = json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()

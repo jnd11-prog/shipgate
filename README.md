@@ -90,13 +90,15 @@ Unlike the normal approximation, it stays inside [0, 1] and behaves well at smal
 
 **Judge calibration.** κ corrects raw agreement for chance. For a release gate, the most important number is **fail recall**, *TN / (TN + FP)*: the share of human-failed replies the judge also fails. A lenient judge lets bad outputs through without anyone noticing.
 
-**Gate.** BLOCKED if any of these holds: the pass rate (or its lower bound with `--gate-on lower`) is below `--min-pass`; any `critical` case fails; any case that passed in `--baseline` now fails (override with `--allow-regressions`); any case in `--baseline` is missing from this run (override with `--allow-removed`); any case was edited since `--baseline` (override with `--allow-changed`); any model or judge call errored, because the run is then incomplete.
+**Gate.** BLOCKED if any of these holds: the pass rate (or its lower bound with `--gate-on lower`) is below `--min-pass`; any `critical` case fails; any case that passed in `--baseline` now fails (override with `--allow-regressions`); any case in `--baseline` is missing from this run (override with `--allow-removed`); any case was edited since `--baseline` (override with `--allow-changed`); the judge changed since `--baseline` and the suite has judge-graded cases in common with it (override with `--allow-judge-change`); any model or judge call errored, because the run is then incomplete.
 
 **Exit codes.** 0 means SHIP, 1 means BLOCKED, and 2 means the input was bad, so nothing was decided. CI should treat anything but 0 as "do not ship".
 
 **Failing closed.** Most mistakes in a suite file fail open: a case with no checks always passes, and `"severity": "Critical"` is not `"critical"`. Shipgate rejects unknown keys, unknown severities, duplicate ids and empty checks before it makes any API call. A baseline from a different suite is rejected, and one with a different trial count is flagged as a biased comparison.
 
 **Edited cases.** Each result stores a fingerprint of its case's input, severity and checks. If a case was edited since the baseline, it's a different test under the same id, so it is left out of the comparison and blocks the gate. Otherwise loosening a check would look like fixing the model. To compare fairly, re-run the old prompt on the new suite and use that as the baseline. Unchanged answers come from the cache. Baselines saved before this feature have no fingerprints, so Shipgate warns that it can't detect edits.
+
+**Judge changes.** Each run records its judge's model and a hash of its instructions. If either differs from the baseline's, judge-graded cases are left out of the comparison and the gate blocks, because a more lenient judge would look like a better model. Cases with only rule-based checks still compare. To compare fairly, re-run the baseline with the new judge: the model's answers come from the cache, so only the grading is paid for again. Re-run `shipgate calibrate` too, since the old calibration says nothing about a new judge.
 
 ## Writing a suite
 
@@ -127,7 +129,7 @@ Use rule-based checks wherever possible and the judge only for what rules can't 
 python3 -m unittest discover -s tests -t .
 ```
 
-49 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
+56 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
 
 ## Layout
 

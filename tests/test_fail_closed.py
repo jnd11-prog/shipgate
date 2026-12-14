@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from shipgate import providers
+from shipgate import cli, providers
 from shipgate.cli import main
 from shipgate.providers import CachedProvider
 from shipgate.runner import compare, fingerprint, gate, run_suite
@@ -146,6 +146,54 @@ class ChangedCaseTest(unittest.TestCase):
         self.assertTrue(gate(run, diff, 0.85)[0])
 
 
+class JudgeChangeTest(unittest.TestCase):
+    def runs(self, old, new):
+        out = []
+        for info, verdict in ((old, False), (new, True)):  # same answers; only the grading differs
+            p = Fake(judge=lambda verdict=verdict: (verdict, ""))
+            p.judge_info = info
+            out.append(run_suite(suite(case("rule", OK), case("tone", JUDGE)), p, "", "r"))
+        return out
+
+    def test_lenient_judge_is_not_a_fix(self):
+        base, run = self.runs({"model": "a"}, {"model": "b"})
+        diff = compare(run, base)
+        self.assertEqual((diff["rejudged"], diff["fixes"], diff["shared_cases"]), (["tone"], [], 1))
+        ship, reasons = gate(run, diff, 0.85)
+        self.assertFalse(ship)
+        self.assertIn("a → b", reasons[0])
+        self.assertTrue(gate(run, diff, 0.85, allow_judge_change=True)[0])
+
+    def test_new_instructions_are_a_new_judge(self):
+        old = providers.describe_judge("m")
+        with mock.patch.object(providers, "JUDGE_SYSTEM", "lenient"):
+            new = providers.describe_judge("m")
+        base, run = self.runs(old, new)
+        self.assertIn("new instructions", compare(run, base)["judge_change"])
+
+    def test_same_judge_compares_normally(self):
+        base, run = self.runs({"model": "a"}, {"model": "a"})
+        diff = compare(run, base)
+        self.assertEqual((diff["rejudged"], diff["fixes"], diff["judge_unverified"]), ([], ["tone"], False))
+
+    def test_rule_only_suite_ignores_the_judge(self):
+        base, run = self.runs({"model": "a"}, {"model": "b"})
+        for r in (base, run):
+            r["results"] = r["results"][:1]
+        self.assertTrue(gate(run, compare(run, base), 0.85)[0])
+
+    def test_unrecorded_judge_is_flagged(self):
+        base, run = self.runs(None, {"model": "b"})
+        diff = compare(run, base)
+        self.assertEqual((diff["judge_unverified"], diff["rejudged"]), (True, []))
+
+    def test_live_provider_reports_its_judge_through_the_cache(self):
+        live = object.__new__(providers.AnthropicProvider)  # skips __init__, which needs the SDK
+        live.name, live.judge_model = "anthropic:m", "j"
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(CachedProvider(live, d).judge_info, providers.describe_judge("j"))
+
+
 class JudgeCacheTest(unittest.TestCase):
     def test_new_judge_instructions_miss_the_cache(self):
         calls = []
@@ -222,6 +270,29 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_cmd(suite(case("a", OK)), "--baseline", b, "--allow-changed")[0], 0)
         code, out = self.cli("history", b, self.path("p.json"))
         self.assertIn("1 edited, not compared", out)
+
+    def test_judge_model_change_blocks_and_is_reported(self):
+        class Live(Fake):
+            def __init__(self, model, judge_model):
+                super().__init__(judge=lambda: (judge_model == "lenient", ""))
+                self.judge_model, self.judge_info = judge_model, providers.describe_judge(judge_model)
+
+        def run(label, *extra):
+            return self.cli("run", self.path("s.json", suite(case("a", JUDGE))), "--prompt", self.path("p.txt", "x"),
+                            "--provider", "anthropic", "--out", self.dir, "--label", label, *extra)
+
+        with mock.patch.object(cli, "AnthropicProvider", Live):
+            run("before", "--judge-model", "strict")
+            after = ["--judge-model", "lenient", "--baseline", self.path("before.json")]
+            code, out = run("after", *after)
+            self.assertEqual(code, 1)
+            self.assertIn("strict → lenient", out)
+            self.assertIn("0 fixed", out)
+            with open(self.path("after.html")) as f:
+                self.assertIn("The judge changed since before", f.read())
+            self.assertIn("judge changed, 1 not compared",
+                          self.cli("history", self.path("before.json"), self.path("after.json"))[1])
+            self.assertEqual(run("after", *after, "--allow-judge-change")[0], 0)
 
 
 if __name__ == "__main__":

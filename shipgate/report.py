@@ -85,6 +85,13 @@ def _stats_notes(run: Dict[str, Any], diff: Optional[Dict[str, Any]]) -> str:
     if diff and diff.get("unverified"):
         notes.append(f"{escape(diff['baseline_label'])} was saved by an older Shipgate, so cases edited "
                      "since then can't be detected. Re-run it.")
+    if diff and diff.get("rejudged"):
+        notes.append(f"The judge changed since {escape(diff['baseline_label'])} "
+                     f"({escape(diff['judge_change'])}), so these judge-graded cases were left out of the "
+                     f"comparison: {escape(', '.join(diff['rejudged']))}.")
+    if diff and diff.get("judge_unverified"):
+        notes.append(f"{escape(diff['baseline_label'])} doesn't record its judge, so a judge change "
+                     "can't be detected. Re-run it.")
     if diff and diff.get("baseline_trials", run.get("trials", 1)) != run.get("trials", 1):
         notes.append(f"{escape(diff['baseline_label'])} used {diff['baseline_trials']} trial(s) per case "
                      f"and this run used {run.get('trials', 1)}. More trials is a stricter test, so the "
