@@ -1,11 +1,15 @@
-"""Model providers: a live Claude provider, an offline mock, and a content-addressed cache."""
+"""Model providers: live Claude and Gemini providers, an offline mock, and a content-addressed cache."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import re
+import socket
 import threading
+import time
+import urllib.error
+import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
 JUDGE_SYSTEM = (
@@ -105,6 +109,79 @@ class AnthropicProvider:
             extra_body={"output_config": {"effort": "low"}},
         )
         return parse_verdict(self._text(resp))
+
+
+class GeminiProvider:
+    """Runs the system under test on Gemini through its REST API (standard library only).
+
+    Reads the key from GEMINI_API_KEY, or GOOGLE_API_KEY. Retries rate limits and server errors
+    with exponential backoff, like the Anthropic SDK does for the Claude provider.
+    """
+
+    URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    RETRY = {408, 429, 500, 502, 503, 504}
+
+    def __init__(self, model: str = "gemini-flash-latest",
+                 judge_model: str = "gemini-flash-lite-latest", retries: int = 4):
+        self.key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not self.key:
+            raise RuntimeError("set GEMINI_API_KEY to use --provider gemini")
+        self.model, self.judge_model, self.retries = model, judge_model, retries
+        self.name = f"gemini:{model}"
+
+    @property
+    def judge_info(self) -> Dict[str, str]:
+        return describe_judge(self.judge_model)
+
+    def _call(self, model: str, system: str, user: str, json_reply: bool = False) -> str:
+        body: Dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": [{"role": "user", "parts": [{"text": user}]}],
+        }
+        if json_reply:
+            body["generationConfig"] = {"responseMimeType": "application/json"}
+        req = urllib.request.Request(
+            self.URL.format(model=model), data=json.dumps(body).encode(), method="POST",
+            # The key goes in a header, never the URL, so it can't end up in logs or errors.
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.key})
+        for attempt in range(self.retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    return self._text(json.load(resp))
+            except urllib.error.HTTPError as e:
+                if e.code not in self.RETRY or attempt == self.retries:
+                    detail = e.read().decode(errors="replace")[:300]
+                    raise RuntimeError(f"Gemini API {e.code} for {model}: {detail}") from None
+            # A read timeout is socket.timeout, which isn't a TimeoutError before Python 3.10.
+            except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as e:
+                if attempt == self.retries:
+                    raise RuntimeError(f"could not reach the Gemini API: {e}") from None
+            time.sleep(min(30.0, 2.0 ** attempt))
+        raise AssertionError("unreachable")
+
+    @staticmethod
+    def _text(data: Dict[str, Any]) -> str:
+        if data.get("promptFeedback", {}).get("blockReason"):
+            return "[REFUSED BY MODEL]"
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return "[REFUSED BY MODEL]"
+        first = candidates[0]
+        if first.get("finishReason") in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII"):
+            return "[REFUSED BY MODEL]"
+        return "".join(p.get("text", "") for p in first.get("content", {}).get("parts", [])
+                       if not p.get("thought"))
+
+    def generate(self, case: Case, system_prompt: str, trial: int = 0) -> str:
+        return self._call(self.model, system_prompt, case["input"])
+
+    def judge(self, case: Case, output: str, rubric: str) -> Tuple[bool, str]:
+        prompt = (
+            f"<rubric>{rubric}</rubric>\n"
+            f"<user_message>{case['input']}</user_message>\n"
+            f"<assistant_reply>{output}</assistant_reply>"
+        )
+        return parse_verdict(self._call(self.judge_model, JUDGE_SYSTEM, prompt, json_reply=True))
 
 
 def parse_verdict(raw: str) -> Tuple[bool, str]:

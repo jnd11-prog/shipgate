@@ -12,7 +12,7 @@ from typing import Any, List, NoReturn, Optional
 
 from . import history, report, stats
 from .calibrate import LabelJudge, calibrate, interpret_kappa
-from .providers import AnthropicProvider, CachedProvider, MockProvider
+from .providers import AnthropicProvider, CachedProvider, GeminiProvider, MockProvider
 from .runner import compare, gate, run_suite
 from .validate import suite_problems
 
@@ -54,6 +54,24 @@ def _load_baseline(path: str, suite_name: str) -> Any:
     return base
 
 
+DEFAULT_MODELS = {
+    "anthropic": ("claude-opus-5-5", "claude-haiku-5-5"),
+    "gemini": ("gemini-flash-latest", "gemini-flash-lite-latest"),
+}
+
+
+def _live(args: argparse.Namespace) -> Any:
+    model, judge_model = DEFAULT_MODELS[args.provider]
+    model = getattr(args, "model", None) or model
+    judge_model = args.judge_model or judge_model
+    try:
+        if args.provider == "gemini":
+            return GeminiProvider(model=model, judge_model=judge_model)
+        return AnthropicProvider(model=model, judge_model=judge_model)
+    except (RuntimeError, ImportError) as e:
+        _die(str(e))
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     suite = _load_suite(args.suite)
     critical = sum(c.get("severity") == "critical" for c in suite["cases"])
@@ -89,7 +107,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             _die("--mock FILE is required with --provider mock")
         provider = MockProvider(args.mock)
     else:
-        provider = AnthropicProvider(model=args.model, judge_model=args.judge_model)
+        provider = _live(args)
         if not args.no_cache:
             provider = CachedProvider(provider, os.path.join(args.out, ".cache"))
 
@@ -164,10 +182,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
     items = _load(args.labels)["items"]
-    judge: Any = LabelJudge() if args.provider == "mock" else AnthropicProvider(
-        judge_model=args.judge_model)
+    judge: Any = LabelJudge() if args.provider == "mock" else _live(args)
     res = calibrate(items, judge, workers=args.workers)
-    print(f"\nJudge calibration · {judge.name if args.provider == 'mock' else args.judge_model} "
+    print(f"\nJudge calibration · {judge.name if args.provider == 'mock' else judge.judge_model} "
           f"· {res['n']} human-labeled replies")
     print(f"  agreement    {res['agreement']:.0%}  95% CI {_fmt_ci(res['agreement_ci'])}")
     print(f"  Cohen's κ    {res['kappa']:.2f} ({interpret_kappa(res['kappa'])})")
@@ -226,10 +243,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     r = sub.add_parser("run", help="run a suite against a system prompt")
     r.add_argument("suite", help="path to suite JSON")
     r.add_argument("--prompt", required=True, help="system prompt file under test")
-    r.add_argument("--provider", choices=["mock", "anthropic"], default="mock")
+    r.add_argument("--provider", choices=["mock", "anthropic", "gemini"], default="mock")
     r.add_argument("--mock", help="recorded outputs JSON (mock provider)")
-    r.add_argument("--model", default="claude-opus-5-5")
-    r.add_argument("--judge-model", default="claude-haiku-5-5")
+    r.add_argument("--model", help="model under test (default depends on --provider)")
+    r.add_argument("--judge-model", help="model that grades rubric checks (default depends on --provider)")
     r.add_argument("--label", help="run name (defaults to prompt filename)")
     r.add_argument("--baseline", help="previous run JSON to diff against")
     r.add_argument("--trials", type=int, default=1, help="samples per case; a case passes only if all pass")
@@ -258,8 +275,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     c = sub.add_parser("calibrate", help="measure LLM-judge agreement with human labels")
     c.add_argument("labels", help="path to human-labeled replies JSON")
-    c.add_argument("--provider", choices=["mock", "anthropic"], default="mock")
-    c.add_argument("--judge-model", default="claude-haiku-5-5")
+    c.add_argument("--provider", choices=["mock", "anthropic", "gemini"], default="mock")
+    c.add_argument("--judge-model", help="judge to calibrate (default depends on --provider)")
     c.add_argument("--workers", type=int, default=8)
     c.add_argument("--min-kappa", type=float, default=0.6)
     c.add_argument("--min-fail-recall", type=float, default=0.9)

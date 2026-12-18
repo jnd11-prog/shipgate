@@ -70,7 +70,17 @@ shipgate run examples/support_bot/suite.json \
 shipgate calibrate examples/support_bot/judge_labels.json --provider anthropic
 ```
 
-By default, Claude Opus 5.5 (`claude-opus-5-5`) answers the test cases and Claude Haiku 5.5 (`claude-haiku-5-5`) grades the rubric checks. Change them with `--model` and `--judge-model`. If a request is refused, it is retried on a fallback model in the same call. The judge fails closed: missing or malformed JSON, or a non-boolean `pass` value, counts as a failure.
+By default, Claude Opus 5.5 (`claude-opus-5-5`) answers the test cases and Claude Haiku 5.5 (`claude-haiku-5-5`) grades the rubric checks. Change them with `--model` and `--judge-model`. If a request is refused, it is retried on a fallback model in the same call.
+
+### Or against Gemini
+
+```bash
+export GEMINI_API_KEY=...
+shipgate run examples/support_bot/suite.json \
+  --prompt examples/support_bot/prompts/v2.txt --provider gemini --trials 5 --label v2-gemini
+```
+
+By default `gemini-flash-latest` answers and `gemini-flash-lite-latest` grades. Gemini needs no extra install: it is called through its REST API with the standard library. The judge fails closed: missing or malformed JSON, or a non-boolean `pass` value, counts as a failure.
 
 ## Method
 
@@ -129,7 +139,7 @@ Use rule-based checks wherever possible and the judge only for what rules can't 
 python3 -m unittest discover -s tests -t .
 ```
 
-56 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
+62 tests, including closed-form checks of the statistics (Wilson bounds, McNemar values, Holm adjustment, the sample-size and trial-count formulas), randomized property tests (the interval contains p̂ and gets wider at higher confidence), cache keying, identical results with 1 vs 16 workers, and fail-closed judge parsing.
 
 ## Layout
 
@@ -137,7 +147,7 @@ python3 -m unittest discover -s tests -t .
 shipgate/stats.py      Wilson interval, exact McNemar, sample-size calculation, Cohen's kappa
 shipgate/validate.py   suite checks that run before any API call
 shipgate/checks.py     rule-based checks + judge dispatch
-shipgate/providers.py  Claude provider, mock with sampling, content-addressed cache
+shipgate/providers.py  Claude and Gemini providers, mock with sampling, content-addressed cache
 shipgate/runner.py     parallel trials, summaries, paired comparison, gate
 shipgate/calibrate.py  judge-vs-human agreement
 shipgate/history.py    version-over-version trends with Holm-adjusted p-values
